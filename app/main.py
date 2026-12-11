@@ -1,8 +1,7 @@
-"""教材用の小さな複数サイト CMS（main ブランチ＝脆弱性のある構成）。
+"""教材用の小さな複数サイト CMS（solution ブランチ＝多層修正済み）。
 
-実在の製品のコードではない。公表された構造（CMS の脆弱性を狙った不正アクセスで、
-不正なアカウントの生成と既存アカウントのパスワードの書き換えが起きた）を、
-自作の欠陥で置き換えて再現する。
+実在の製品のコードではない。main の自作の欠陥（ログインなしのアカウント作成・
+再設定キーを確かめないパスワード書き換え）を直した「修正版 1.4.3」に当たる。
 """
 import html
 import os
@@ -15,11 +14,11 @@ from pydantic import BaseModel, Field
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-multisite-cms-lab"
-CMS_VERSION = "1.4.2"
-PENDING_UPDATE = "1.4.3"  # 修正版の適用を「予定」したまま、まだ当てていない
+CMS_VERSION = "1.4.3"
 SESSION_COOKIE = "lab_cms_session"
 
-app = FastAPI(title="Lab Multisite CMS")
+# 使わない API 文書の画面は出さない
+app = FastAPI(title="Lab Multisite CMS", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def db():
@@ -33,15 +32,27 @@ def page(title: str, body: str) -> HTMLResponse:
     )
 
 
+def audit(conn, actor, event_kind: str, target, outcome: str) -> None:
+    """アカウント操作を記録する。パスワード・セッション・再設定キーの値は渡さない。
+
+    記録に失敗したら例外のまま処理を止める（記録の残らない操作を通さない）。
+    """
+    conn.execute(
+        "INSERT INTO cms_audit_logs (actor_username, event_kind, target_username, outcome) "
+        "VALUES (%s, %s, %s, %s)",
+        (actor, event_kind, target, outcome),
+    )
+
+
 @app.get("/ready")
 def ready():
     with db() as conn:
         n_sites = conn.execute("SELECT count(*) FROM lab_sites").fetchone()[0]
     return {
         "service": SERVICE_ID,
-        "variant": "vulnerable-main",
+        "variant": "hardened-solution",
         "cms_version": CMS_VERSION,
-        "pending_update": PENDING_UPDATE,
+        "pending_update": None,
         "sites": n_sites,
     }
 
@@ -114,9 +125,13 @@ def login(body: Login, response: Response):
             (body.username, body.password),
         ).fetchone()
         if not row:
+            # 実在するアカウント名のときだけ対象として残す（打ち間違えたパスワードなどを記録しない）
+            known = conn.execute("SELECT 1 FROM cms_users WHERE username = %s", (body.username,)).fetchone()
+            audit(conn, None, "login", body.username if known else None, "denied_bad_credentials")
             raise HTTPException(status_code=401, detail="login_failed")
         token = secrets.token_urlsafe(32)
         conn.execute("INSERT INTO cms_sessions (token, user_id) VALUES (%s, %s)", (token, row[0]))
+        audit(conn, row[1], "login", row[1], "allowed")
     response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict", path="/")
     return {"status": "ok", "username": row[1], "role": row[2]}
 
@@ -132,6 +147,11 @@ def current_user(request: Request):
             "JOIN cms_users u ON u.user_id = s.user_id WHERE s.token = %s",
             (token,),
         ).fetchone()
+
+
+def account_actor(request: Request):
+    """アカウントを作る・変える操作の依頼者。セッションが無ければ None（未ログイン）。"""
+    return current_user(request)
 
 
 def require_admin(request: Request):
@@ -168,53 +188,81 @@ class NewUser(BaseModel):
 
 
 @app.post("/cms-api/users", status_code=201)
-def create_user(body: NewUser):
-    # 教材用の欠陥（修正版 1.4.3 で直る想定）：旧版互換の登録処理が残っていて、
-    # 依頼したのが誰か（ログインしているか・管理者か）を確かめず、役割も依頼どおりに作る。
+def create_user(body: NewUser, request: Request):
+    # 修正：アカウントを作れるのは管理者のセッションだけ
+    actor = account_actor(request)
     with db() as conn:
+        if not actor:
+            audit(conn, None, "user_create", body.username, "denied_unauthenticated")
+            raise HTTPException(status_code=401, detail="authentication_required")
+        if actor[2] != "administrator":
+            audit(conn, actor[1], "user_create", body.username, "denied_forbidden")
+            raise HTTPException(status_code=403, detail="forbidden")
         exists = conn.execute("SELECT 1 FROM cms_users WHERE username = %s", (body.username,)).fetchone()
         if exists:
+            audit(conn, actor[1], "user_create", body.username, "denied_conflict")
             raise HTTPException(status_code=409, detail="username_taken")
         conn.execute(
             "INSERT INTO cms_users (username, display_name, email, role, password_hash) "
             "VALUES (%s, %s, %s, %s, crypt(%s, gen_salt('bf', 8)))",
             (body.username, body.display_name, body.email, body.role, body.password),
         )
+        audit(conn, actor[1], "user_create", body.username, "allowed")
     return {"status": "created", "username": body.username, "role": body.role}
 
 
 class PasswordChange(BaseModel):
+    # 修正：再設定キー（reset_key）は受け付けない。送られても使わない
     new_password: str = Field(min_length=8, max_length=200)
-    reset_key: str = Field(default="", max_length=200)
     current_password: str = Field(default="", max_length=200)
 
 
 @app.post("/cms-api/users/{username}/password")
-def change_password(username: str, body: PasswordChange):
-    # 教材用の欠陥（修正版 1.4.3 で直る想定）：旧版の再設定処理が、再設定キーが
-    # 「入っているか」だけを見て、正しいキーかどうか・誰の依頼かを確かめない。
-    if not body.reset_key:
-        raise HTTPException(status_code=400, detail="reset_key_required")
+def change_password(username: str, body: PasswordChange, request: Request):
+    # 修正：本人（現在のパスワードを添える）か、管理者のセッションだけが変えられる
+    actor = account_actor(request)
+    my_token = request.cookies.get(SESSION_COOKIE)
     with db() as conn:
-        cur = conn.execute(
-            "UPDATE cms_users SET password_hash = crypt(%s, gen_salt('bf', 8)), updated_at = now() "
-            "WHERE username = %s",
-            (body.new_password, username),
-        )
-        if cur.rowcount != 1:
+        target = conn.execute("SELECT user_id FROM cms_users WHERE username = %s", (username,)).fetchone()
+        target_name = username if target else None
+        if not actor:
+            audit(conn, None, "password_change", target_name, "denied_unauthenticated")
+            raise HTTPException(status_code=401, detail="authentication_required")
+        if actor[1] == username:
+            ok = conn.execute(
+                "SELECT 1 FROM cms_users WHERE user_id = %s AND password_hash = crypt(%s, password_hash)",
+                (actor[0], body.current_password),
+            ).fetchone()
+            if not ok:
+                audit(conn, actor[1], "password_change", username, "denied_bad_current_password")
+                raise HTTPException(status_code=403, detail="forbidden")
+        elif actor[2] != "administrator":
+            audit(conn, actor[1], "password_change", target_name, "denied_forbidden")
+            raise HTTPException(status_code=403, detail="forbidden")
+        if not target:
+            audit(conn, actor[1], "password_change", None, "denied_not_found")
             raise HTTPException(status_code=404, detail="not_found")
+        conn.execute(
+            "UPDATE cms_users SET password_hash = crypt(%s, gen_salt('bf', 8)), updated_at = now() "
+            "WHERE user_id = %s",
+            (body.new_password, target[0]),
+        )
+        # パスワードを変えたら、対象アカウントの他のセッションを失効させる（依頼者自身の今のセッションは残す）
+        conn.execute(
+            "DELETE FROM cms_sessions WHERE user_id = %s AND token IS DISTINCT FROM %s",
+            (target[0], my_token),
+        )
+        audit(conn, actor[1], "password_change", username, "allowed")
     return {"status": "password_updated", "username": username}
 
 
 @app.get("/cms-api/inquiries")
 def list_inquiries(request: Request):
-    # 管理者なら、全サイトの問い合わせの氏名・連絡先・本文をそのまま読める
+    # 修正：CMS からは問い合わせの件数だけを返す（氏名・連絡先・本文は CMS の権限では読めない）
     require_admin(request)
     with db() as conn:
         rows = conn.execute(
-            "SELECT s.slug, i.sender_name, i.sender_email, i.sender_phone, i.message "
-            "FROM lab_inquiries i JOIN lab_sites s ON s.site_id = i.site_id ORDER BY i.inquiry_id"
+            "SELECT s.slug, count(i.inquiry_id) FROM lab_sites s "
+            "LEFT JOIN lab_inquiries i ON i.site_id = s.site_id GROUP BY s.site_id, s.slug ORDER BY s.site_id"
         ).fetchall()
-    return {"inquiries": [
-        {"site": s, "name": n, "email": e, "phone": p, "message": m} for s, n, e, p, m in rows
-    ]}
+    return {"sites": [{"site": s, "inquiries": n} for s, n in rows]}

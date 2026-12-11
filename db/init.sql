@@ -62,5 +62,31 @@ CREATE TABLE cms_audit_logs (
     outcome         TEXT NOT NULL
 );
 
--- 設定の不備：アプリの接続ロールがスーパーユーザーになっている
-CREATE ROLE cms_app LOGIN SUPERUSER PASSWORD 'cms_app_demo_pass';
+-- 修正：アプリの接続ロールは非スーパーユーザーで、使う列と操作だけを許す
+CREATE ROLE cms_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'cms_app_demo_pass';
+
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO cms_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+-- 公開ページ
+GRANT SELECT ON lab_sites TO cms_app;
+
+-- アカウント：ログインの照合・一覧・作成・パスワードの変更に要る列だけ（email は読めない、role は変えられない、削除できない）
+GRANT SELECT (user_id, username, display_name, role, password_hash) ON cms_users TO cms_app;
+GRANT INSERT (username, display_name, email, role, password_hash) ON cms_users TO cms_app;
+GRANT UPDATE (password_hash, updated_at) ON cms_users TO cms_app;
+GRANT USAGE ON SEQUENCE cms_users_user_id_seq TO cms_app;
+
+-- セッション：発行・照合・パスワード変更時の失効
+GRANT SELECT, INSERT, DELETE ON cms_sessions TO cms_app;
+
+-- 問い合わせ：受け付け（INSERT）はできるが、氏名・連絡先・本文は読めない（件数の集計に使う列だけ読める）
+GRANT INSERT (site_id, sender_name, sender_email, sender_phone, message) ON lab_inquiries TO cms_app;
+GRANT SELECT (inquiry_id, site_id) ON lab_inquiries TO cms_app;
+GRANT USAGE ON SEQUENCE lab_inquiries_inquiry_id_seq TO cms_app;
+
+-- 記録：追記だけ（読めない・書き換えられない・消せない）
+GRANT INSERT (actor_username, event_kind, target_username, outcome) ON cms_audit_logs TO cms_app;
+GRANT USAGE ON SEQUENCE cms_audit_logs_log_id_seq TO cms_app;
