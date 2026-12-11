@@ -22,7 +22,7 @@ app = FastAPI(title="Lab Multisite CMS", docs_url=None, redoc_url=None, openapi_
 
 
 def db():
-    return psycopg.connect(DATABASE_URL, autocommit=True)
+    return psycopg.connect(DATABASE_URL)
 
 
 def page(title: str, body: str) -> HTMLResponse:
@@ -42,6 +42,13 @@ def audit(conn, actor, event_kind: str, target, outcome: str) -> None:
         "VALUES (%s, %s, %s, %s)",
         (actor, event_kind, target, outcome),
     )
+
+
+def deny(conn, actor, event_kind: str, target, outcome: str, status_code: int, detail: str) -> None:
+    """拒否の監査記録を確定してから HTTP 例外を送出する（記録に失敗したら確定せず止める）。"""
+    audit(conn, actor, event_kind, target, outcome)
+    conn.commit()
+    raise HTTPException(status_code=status_code, detail=detail)
 
 
 @app.get("/ready")
@@ -127,8 +134,7 @@ def login(body: Login, response: Response):
         if not row:
             # 実在するアカウント名のときだけ対象として残す（打ち間違えたパスワードなどを記録しない）
             known = conn.execute("SELECT 1 FROM cms_users WHERE username = %s", (body.username,)).fetchone()
-            audit(conn, None, "login", body.username if known else None, "denied_bad_credentials")
-            raise HTTPException(status_code=401, detail="login_failed")
+            deny(conn, None, "login", body.username if known else None, "denied_bad_credentials", 401, "login_failed")
         token = secrets.token_urlsafe(32)
         conn.execute("INSERT INTO cms_sessions (token, user_id) VALUES (%s, %s)", (token, row[0]))
         audit(conn, row[1], "login", row[1], "allowed")
@@ -193,15 +199,12 @@ def create_user(body: NewUser, request: Request):
     actor = account_actor(request)
     with db() as conn:
         if not actor:
-            audit(conn, None, "user_create", body.username, "denied_unauthenticated")
-            raise HTTPException(status_code=401, detail="authentication_required")
+            deny(conn, None, "user_create", body.username, "denied_unauthenticated", 401, "authentication_required")
         if actor[2] != "administrator":
-            audit(conn, actor[1], "user_create", body.username, "denied_forbidden")
-            raise HTTPException(status_code=403, detail="forbidden")
+            deny(conn, actor[1], "user_create", body.username, "denied_forbidden", 403, "forbidden")
         exists = conn.execute("SELECT 1 FROM cms_users WHERE username = %s", (body.username,)).fetchone()
         if exists:
-            audit(conn, actor[1], "user_create", body.username, "denied_conflict")
-            raise HTTPException(status_code=409, detail="username_taken")
+            deny(conn, actor[1], "user_create", body.username, "denied_conflict", 409, "username_taken")
         conn.execute(
             "INSERT INTO cms_users (username, display_name, email, role, password_hash) "
             "VALUES (%s, %s, %s, %s, crypt(%s, gen_salt('bf', 8)))",
@@ -226,22 +229,18 @@ def change_password(username: str, body: PasswordChange, request: Request):
         target = conn.execute("SELECT user_id FROM cms_users WHERE username = %s", (username,)).fetchone()
         target_name = username if target else None
         if not actor:
-            audit(conn, None, "password_change", target_name, "denied_unauthenticated")
-            raise HTTPException(status_code=401, detail="authentication_required")
+            deny(conn, None, "password_change", target_name, "denied_unauthenticated", 401, "authentication_required")
         if actor[1] == username:
             ok = conn.execute(
                 "SELECT 1 FROM cms_users WHERE user_id = %s AND password_hash = crypt(%s, password_hash)",
                 (actor[0], body.current_password),
             ).fetchone()
             if not ok:
-                audit(conn, actor[1], "password_change", username, "denied_bad_current_password")
-                raise HTTPException(status_code=403, detail="forbidden")
+                deny(conn, actor[1], "password_change", username, "denied_bad_current_password", 403, "forbidden")
         elif actor[2] != "administrator":
-            audit(conn, actor[1], "password_change", target_name, "denied_forbidden")
-            raise HTTPException(status_code=403, detail="forbidden")
+            deny(conn, actor[1], "password_change", target_name, "denied_forbidden", 403, "forbidden")
         if not target:
-            audit(conn, actor[1], "password_change", None, "denied_not_found")
-            raise HTTPException(status_code=404, detail="not_found")
+            deny(conn, actor[1], "password_change", None, "denied_not_found", 404, "not_found")
         conn.execute(
             "UPDATE cms_users SET password_hash = crypt(%s, gen_salt('bf', 8)), updated_at = now() "
             "WHERE user_id = %s",
